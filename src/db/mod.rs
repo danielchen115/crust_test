@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{postgres::{PgPoolOptions, PgPool}};
 
-pub type DbResult<T> = Result<T, sqlx::migrate::MigrateError>;
+pub type DbResult<T> = Result<T, sqlx::Error>;
 
 #[derive(Debug, Clone)]
 pub struct Db { pool: PgPool }
@@ -17,7 +17,7 @@ impl Db {
     }
 
     /// Run SQLx migrations in ./migrations
-    pub async fn migrate(&self) -> DbResult<()> {
+    pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
         sqlx::migrate!("./migrations").run(&self.pool).await
     }
 
@@ -112,4 +112,5 @@ impl Db {
         .await?;
         Ok(rows)
     }
+
 }
