@@ -21,7 +21,7 @@ impl Db {
         sqlx::migrate!("./migrations").run(&self.pool).await
     }
 
-    pub fn pool(&self) -> &PgPool { &self.pool }
+    
 }
 
 // -----------------------------
@@ -36,7 +36,7 @@ pub struct Condition {
     pub humidity: Option<f64>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
 pub struct NewCondition {
     pub time: DateTime<Utc>,
     pub location: String,
@@ -44,13 +44,7 @@ pub struct NewCondition {
     pub humidity: Option<f64>,
 }
 
-#[derive(sqlx::FromRow, Debug, Clone, serde::Serialize)]
-pub struct RollupRow {
-    pub ts: DateTime<Utc>,
-    pub location: String,
-    pub avg_temperature: Option<f64>,
-    pub avg_humidity: Option<f64>,
-}
+
 
 // -----------------------------
 // Public API

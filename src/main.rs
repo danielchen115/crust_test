@@ -1,21 +1,28 @@
 mod db; // uses src/db.rs you already have
 
 use axum::{
-    extract::{Query, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
     http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, Utc};
-use db::{Db, NewCondition, Condition, RollupRow};
+use db::{Condition, Db, NewCondition};
 use dotenvy::dotenv;
+use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::broadcast};
+
 
 #[derive(Clone)]
 struct AppState {
     db: Arc<Db>,
+    tx: broadcast::Sender<Condition>,
 }
 
 #[tokio::main]
@@ -26,6 +33,9 @@ async fn main() -> anyhow::Result<()> {
     let db_url = std::env::var("DATABASE_URL")?;
     let db = Arc::new(Db::connect(&db_url, 10).await?);
 
+    // Create a broadcast channel for sending conditions to websockets
+    let (tx, _) = broadcast::channel(100);
+
     // Optional: run migrations
     if let Err(e) = db.migrate().await {
         eprintln!("migrate() failed: {e}");
@@ -34,9 +44,10 @@ async fn main() -> anyhow::Result<()> {
     // Routes
     let app = Router::new()
         .route("/healthz", get(health))
+        .route("/ws", get(ws_handler))
         .route("/conditions", post(insert_conditions).get(get_conditions))
         .route("/conditions/latest", get(get_latest))
-        .with_state(AppState { db });
+        .with_state(AppState { db, tx });
 
     // Bind
     let addr: SocketAddr = "0.0.0.0:8080".parse().unwrap();
@@ -46,7 +57,50 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn health() -> &'static str { "ok" }
+async fn health() -> &'static str {
+    "ok"
+}
+
+// ---------- Websocket ----------
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(|socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState) {
+    let mut rx = state.tx.subscribe();
+    let (mut sender, mut receiver) = socket.split();
+
+    // Forward messages from broadcast to client
+    let mut send_task = tokio::spawn(async move {
+        while let Ok(msg) = rx.recv().await {
+            if sender
+                .send(Message::Text(serde_json::to_string(&msg).unwrap()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Handle messages from client
+    let mut recv_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = receiver.next().await {
+            if let Message::Close(_) = msg {
+                break;
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = (&mut send_task) => recv_task.abort(),
+        _ = (&mut recv_task) => send_task.abort(),
+    };
+}
 
 // ---------- POST /conditions ----------
 
@@ -56,10 +110,17 @@ async fn insert_conditions(
     State(state): State<AppState>,
     Json(rows): Json<Vec<NewCondition>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    match state.db.insert_conditions(&rows).await {
-        Ok(n) => Ok(Json(serde_json::json!({ "inserted": n }))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    let n = match state.db.insert_conditions(&rows).await {
+        Ok(n) => n,
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    };
+
+    // broadcast each new condition
+    for row in rows {
+        let _ = state.tx.send(row.into());
     }
+
+    Ok(Json(serde_json::json!({ "inserted": n })))
 }
 
 // ---------- GET /conditions ----------
@@ -88,14 +149,6 @@ async fn get_conditions(
 
 // ---------- GET /conditions/rollup ----------
 
-#[derive(Deserialize)]
-struct RollupParams {
-    bucket: String, // e.g. "1 minute" | "5 minutes" | "1 hour"
-    start: Option<DateTime<Utc>>,
-    end: Option<DateTime<Utc>>,
-    locations: String, // "nyc,sf"
-}
-
 // ---------- GET /conditions/latest ----------
 
 #[derive(Deserialize)]
@@ -108,7 +161,12 @@ async fn get_latest(
     Query(p): Query<LatestParams>,
 ) -> Result<Json<Vec<Condition>>, (StatusCode, String)> {
     let locs: Vec<&str> = split_csv(&p.locations);
-    state.db.latest_by_location(&locs).await.map(Json).map_err(internal)
+    state
+        .db
+        .latest_by_location(&locs)
+        .await
+        .map(Json)
+        .map_err(internal)
 }
 
 // ---------- helpers ----------
@@ -122,4 +180,15 @@ fn split_csv(s: &str) -> Vec<&str> {
 
 fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+impl From<NewCondition> for Condition {
+    fn from(nc: NewCondition) -> Self {
+        Self {
+            time: nc.time,
+            location: nc.location,
+            temperature: nc.temperature,
+            humidity: nc.humidity,
+        }
+    }
 }
